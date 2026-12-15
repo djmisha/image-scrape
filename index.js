@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-// Drip-sync EDM Train artist images into Cloudflare R2 (artists/{edmtrain_id}.jpg).
+// Drip-sync EDM Train artist images into Cloudflare R2 (artists/{edmtrain_id}.webp, originals byte-for-byte).
 // One request at a time, checkpointed, resumable. See README for run commands.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import sharp from "sharp";
 import { S3Client, HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -27,7 +26,13 @@ const MIN_DELAY_MS = 1000;
 const JITTER_MS = 1000;
 const MAX_ATTEMPTS = 6;
 const STOP_AT = process.env.STOP_AT;
-const args = new Set(process.argv.slice(2));
+const argv = process.argv.slice(2);
+const args = new Set(argv);
+const limitIdx = argv.findIndex((a) => a === "--limit" || a.startsWith("--limit="));
+const LIMIT = limitIdx === -1
+  ? Infinity
+  : Number(argv[limitIdx].includes("=") ? argv[limitIdx].split("=")[1] : argv[limitIdx + 1]);
+if (!(LIMIT > 0)) throw new Error("--limit must be a positive number");
 
 let s3;
 const getS3 = () => {
@@ -42,13 +47,18 @@ const getS3 = () => {
   return s3;
 };
 
+let stopping = false;
 const log = (level, event, data = {}) =>
   console.log(JSON.stringify({ ts: new Date().toISOString(), level, event, ...data }));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = async (ms) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !stopping && !pastStopAt()) {
+    await new Promise((r) => setTimeout(r, Math.min(1000, end - Date.now())));
+  }
+};
 const backoffMs = (attempt) =>
   Math.min(30_000 * 2 ** attempt, 15 * 60_000) + Math.floor(Math.random() * 5_000);
 
-let stopping = false;
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
     if (stopping) process.exit(130);
@@ -138,7 +148,7 @@ async function existsInR2(key) {
   }
 }
 
-async function putWithRetry(key, body) {
+async function putWithRetry(key, body, contentType) {
   for (let attempt = 0; ; attempt++) {
     try {
       await getS3().send(
@@ -146,15 +156,16 @@ async function putWithRetry(key, body) {
           Bucket: BUCKET,
           Key: key,
           Body: body,
-          ContentType: "image/jpeg",
+          ContentType: contentType,
           CacheControl: "public, max-age=604800",
         })
       );
-      return;
+      return true;
     } catch (e) {
       if (attempt >= MAX_ATTEMPTS - 1) throw e;
       log("warn", "r2_put_retry", { key, attempt, error: String(e) });
       await sleep(backoffMs(attempt));
+      if (stopping || pastStopAt()) return false;
     }
   }
 }
@@ -184,7 +195,7 @@ let consecutive429 = 0;
 let consecutiveMissing = 0;
 
 async function processArtist(id) {
-  const key = PREFIX + "/" + id + ".jpg";
+  const key = PREFIX + "/" + id + ".webp";
   if (!args.has("--refresh") && (await existsInR2(key))) return { status: "exists", paced: false };
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -195,6 +206,7 @@ async function processArtist(id) {
       consecutive429 = 0;
       log("warn", "network_error", { id, attempt, error: String(e) });
       if (attempt < MAX_ATTEMPTS - 1) await sleep(backoffMs(attempt));
+      if (stopping || pastStopAt()) return { status: "interrupted", paced: false };
       continue;
     }
     const kind = await classify(res);
@@ -202,18 +214,11 @@ async function processArtist(id) {
       consecutive429 = 0;
       consecutiveMissing = 0;
       const input = Buffer.from(await res.arrayBuffer());
-      let jpg;
-      try {
-        jpg = await sharp(input)
-          .resize(400, 400, { fit: "inside", withoutEnlargement: true })
-          .jpeg({ quality: 80, mozjpeg: true })
-          .toBuffer();
-      } catch (e) {
-        log("warn", "bad_image", { id, error: String(e) });
-        return { status: "bad_image", paced: true };
+      const contentType = res.headers.get("content-type");
+      if (!(await putWithRetry(key, input, contentType))) {
+        return { status: "interrupted", paced: false };
       }
-      await putWithRetry(key, jpg);
-      return { status: "ok", paced: true, srcBytes: input.length, bytes: jpg.length };
+      return { status: "ok", paced: true, bytes: input.length };
     }
     if (kind === "missing") {
       consecutive429 = 0;
@@ -225,11 +230,13 @@ async function processArtist(id) {
       const wait = consecutive429 >= 3 ? 30 * 60_000 : backoffMs(attempt);
       log("warn", "throttled", { id, attempt, consecutive429, waitMs: wait });
       await sleep(wait);
+      if (stopping || pastStopAt()) return { status: "interrupted", paced: false };
       continue;
     }
     consecutive429 = 0;
     log("warn", "retryable_status", { id, attempt, http: res.status });
     if (attempt < MAX_ATTEMPTS - 1) await sleep(backoffMs(attempt));
+    if (stopping || pastStopAt()) return { status: "interrupted", paced: false };
   }
   return { status: "failed", paced: true };
 }
@@ -246,10 +253,28 @@ async function canaryOk() {
 
 function pastStopAt() {
   if (!STOP_AT) return false;
-  const [h, m] = STOP_AT.split(":").map(Number);
-  const now = new Date();
-  const mins = now.getHours() * 60 + now.getMinutes();
-  return mins >= h * 60 + m && mins < 12 * 60;
+  const now = ptMinutes();
+  const stop = toMin(STOP_AT);
+  if (!START_AT) return now >= stop && now < 12 * 60;
+  const start = toMin(START_AT);
+  const inWindow = start <= stop ? now >= start && now < stop : now >= start || now < stop;
+  return !inWindow;
+}
+
+const START_AT = process.env.START_AT;
+const toMin = (hhmm) => {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+};
+function ptMinutes() {
+  const p = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  return Number(p.find((x) => x.type === "hour").value) * 60
+    + Number(p.find((x) => x.type === "minute").value);
 }
 
 async function main() {
@@ -269,6 +294,7 @@ async function main() {
   for (const s of progress.values()) counts[s] = (counts[s] || 0) + 1;
   log("info", "start", { total: queue.ids.length, remaining: todo.length, ...counts });
 
+  let uploaded = 0;
   for (let i = 0; i < todo.length; i++) {
     if (stopping) break;
     if (pastStopAt()) {
@@ -276,18 +302,25 @@ async function main() {
       break;
     }
     if (consecutiveMissing >= 100 || (i > 0 && i % 500 === 0)) {
-      while (!(await canaryOk())) {
+      while (!(await canaryOk()) && !stopping && !pastStopAt()) {
         log("warn", "canary_failed_pausing", { minutes: 60 });
         await sleep(60 * 60_000);
       }
+      if (stopping || pastStopAt()) break;
       await sleep(MIN_DELAY_MS + Math.floor(Math.random() * JITTER_MS));
+      if (stopping || pastStopAt()) break;
       consecutiveMissing = 0;
     }
     const id = todo[i];
     const t0 = Date.now();
     const r = await processArtist(id);
+    if (r.status === "interrupted") break;
     record(id, r.status, { http: r.http, bytes: r.bytes });
     log("info", "artist", { id, ...r, ms: Date.now() - t0, n: i + 1, remaining: todo.length - i - 1 });
+    if (r.status === "ok" && ++uploaded >= LIMIT) {
+      log("info", "limit_reached", { limit: LIMIT });
+      break;
+    }
     if (r.paced) await sleep(MIN_DELAY_MS + Math.floor(Math.random() * JITTER_MS));
   }
   log("info", "exit", { stopped: stopping });
